@@ -1,21 +1,25 @@
 {
   "name": "xjtlu-core-cli",
-  "version": "0.1.0",
+  "version": "0.2.0-beta.1",
   "description": "Dynamic CLI for XJTLU Learning Mall Core (Moodle) — login once, drive every web-service function the site exposes.",
   "bin": {
     "lmc": "dist/index.js"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && cp src/catalog.json dist/catalog.json",
+    "build": "tsc -p tsconfig.json && node build.cjs",
+    "package:windows": "npm run build && node windows/package.cjs",
+    "test": "npm run build && node --test test/windows.test.cjs",
     "watch": "tsc -w -p tsconfig.json",
     "start": "node dist/index.js"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=20.19.0"
   },
   "dependencies": {
+    "content-disposition": "^2.0.1",
     "node-html-parser": "^9.0.4",
-    "playwright": "^1.48.0"
+    "playwright": "^1.48.0",
+    "sanitize-filename": "^1.6.5"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

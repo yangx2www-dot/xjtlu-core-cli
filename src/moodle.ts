@@ -2,6 +2,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { SiteConfig, Session, saveSession } from "./config";
 import { debug } from "./output";
+import { parse } from "node-html-parser";
 
 /** Thrown when the token/cookie is no longer valid — the caller should re-login. */
 export class AuthError extends Error {
@@ -56,7 +57,7 @@ function maybeInstallProxy(): void {
     // this is a best-effort enhancement.
     const undici = require("undici");
     undici.setGlobalDispatcher(new undici.ProxyAgent(proxy));
-    debug("using proxy", proxy);
+    debug("using configured proxy");
   } catch {
     debug("HTTPS_PROXY set but 'undici' module not available; ignoring");
   }
@@ -71,16 +72,19 @@ function maybeInstallProxy(): void {
 export async function siteFetch(url: string, init: RequestInit = {}): Promise<Response> {
   maybeInstallProxy();
   try {
-    return await fetch(url, init);
+    const target = new URL(url);
+    const canRetry = (target.pathname === "/my/" && init.method === "GET") ||
+      (target.pathname === "/lib/ajax/service.php" &&
+        target.searchParams.get("info") === "core_course_get_enrolled_courses_by_timeline_classification");
+    return await fetch(url, init).catch((err) => {
+      if (!canRetry || err.cause?.code !== "UND_ERR_SOCKET") throw err;
+      return fetch(url, init);
+    });
   } catch (e: any) {
     const cause = e?.cause;
     const why = String(cause?.message || cause?.code || "");
     if (/redirect count exceeded/i.test(why)) {
-      throw new Error(
-        "Session expired (the site keeps redirecting to the login page). " +
-          "Log in at https://core.xjtlu.edu.cn/ in your browser, then run " +
-          "`lmc login --from-browser <browser>` or `lmc login --cookie-header '<Cookie header>'`."
-      );
+      throw new Error("Too many redirects. Check the site and run lmc status.");
     }
     const code = cause?.code && cause.code !== why ? `${cause.code} ` : "";
     throw new Error(why ? `${e.message}: ${code}${why}` : String(e?.message || e));
@@ -113,9 +117,16 @@ export function flattenParams(
 }
 
 export interface RawResponse {
+  url: string;
   status: number;
   headers: Headers;
   text: string;
+}
+
+export function hasAccount(html: string): boolean {
+  const page = parse(html);
+  return !page.querySelector('form#login, form.loginform, body.notloggedin, #page-login-index') &&
+    !!page.querySelector('.usermenu .userbutton, [data-region="user-menu"], a[href*="/login/logout.php"], a[href*="/user/profile.php?id="]');
 }
 
 export class MoodleClient {
@@ -143,12 +154,13 @@ export class MoodleClient {
   /** GET a page/endpoint with the session cookie and return its text. */
   async htmlGet(pathOrUrl: string, query?: Record<string, string | number>): Promise<string> {
     const res = await this.raw("GET", pathOrUrl, { query, redirect: "follow" });
-    const t = res.text.trimStart();
-    if (/\/login\/index\.php/.test(res.headers.get("x-final-url") || "") ||
-        (/loginform|id="login"/i.test(res.text) && !/M\.cfg/.test(res.text))) {
+    if (new URL(res.url).origin !== new URL(this.cfg.baseUrl).origin ||
+        /\/login\//.test(new URL(res.url).pathname) ||
+        /<form\b[^>]*(?:id=["']login["']|class=["'][^"']*\bloginform\b)/i.test(res.text)) {
       throw new AuthError("Session expired (redirected to login). Run: lmc login");
     }
-    void t;
+    if (res.status === 401) throw new AuthError("Session expired. Run: lmc login");
+    if (res.status !== 200) throw new WSError("Page request failed (HTTP " + res.status + ")");
     return res.text;
   }
 
@@ -189,10 +201,12 @@ export class MoodleClient {
     }
     const headers: Record<string, string> = { ...(opts.headers || {}) };
     if (opts.useCookie !== false) {
+      if (new URL(url).origin !== new URL(this.cfg.baseUrl).origin)
+        throw new Error("Refusing to send a session outside the configured site.");
       const ch = this.cookieHeader();
       if (ch) headers["Cookie"] = ch;
     }
-    debug("HTTP", method, url);
+    debug("HTTP", method, new URL(url).pathname);
     const res = await siteFetch(url, {
       method,
       headers,
@@ -200,7 +214,7 @@ export class MoodleClient {
       redirect: opts.redirect || "follow",
     });
     const text = await res.text();
-    return { status: res.status, headers: res.headers, text };
+    return { url: res.url, status: res.status, headers: res.headers, text };
   }
 
   /** Multipart POST (form fields + files) with the session cookie. */
@@ -222,24 +236,34 @@ export class MoodleClient {
     const headers: Record<string, string> = {};
     const ch = this.cookieHeader();
     if (ch) headers["Cookie"] = ch;
-    debug("HTTP POST(multipart)", url);
+    if (new URL(url).origin !== new URL(this.cfg.baseUrl).origin)
+      throw new Error("Form action must be on the configured site.");
+    debug("HTTP POST(multipart)", new URL(url).pathname);
     const res = await siteFetch(url, { method: "POST", headers, body: fd, redirect: "follow" });
     const text = await res.text();
-    return { status: res.status, headers: res.headers, text };
+    return { url: res.url, status: res.status, headers: res.headers, text };
   }
 
   /** Fetch raw bytes (for file downloads) with the session cookie. */
-  async bytes(pathOrUrl: string): Promise<{ status: number; buf: Buffer; contentType: string | null }> {
+  async bytes(pathOrUrl: string) {
     maybeInstallProxy();
     const url = /^https?:\/\//.test(pathOrUrl)
       ? pathOrUrl
       : this.cfg.baseUrl + (pathOrUrl.startsWith("/") ? "" : "/") + pathOrUrl;
+    const origin = new URL(this.cfg.baseUrl).origin;
+    if (new URL(url).origin !== origin) throw new Error("Download must be on the configured site.");
     const headers: Record<string, string> = {};
     const ch = this.cookieHeader();
     if (ch) headers["Cookie"] = ch;
     const res = await siteFetch(url, { headers, redirect: "follow" });
+    if (new URL(res.url).origin !== origin || /\/login\//.test(new URL(res.url).pathname))
+      throw new AuthError("Download redirected outside the course site or to login.");
+    if (res.status !== 200) throw new Error("Download failed (HTTP " + res.status + ")");
     const ab = await res.arrayBuffer();
-    return { status: res.status, buf: Buffer.from(ab), contentType: res.headers.get("content-type") };
+    return {
+      status: res.status, buf: Buffer.from(ab), contentType: res.headers.get("content-type"),
+      disposition: res.headers.get("content-disposition"), url: res.url,
+    };
   }
 
   /**
@@ -294,14 +318,22 @@ export class MoodleClient {
         body: JSON.stringify([{ index: 0, methodname: fn, args }]),
         headers: { "Content-Type": "application/json" },
       });
-      // A login redirect returns HTML, not JSON.
-      const trimmed = res.text.trimStart();
-      if (!trimmed.startsWith("[") && !trimmed.startsWith("{")) {
-        throw new AuthError(
-          "Session appears to have expired (got a login page). Run: lmc login"
-        );
+      const final = new URL(res.url);
+      if (res.status === 401 || final.origin !== new URL(this.cfg.baseUrl).origin ||
+          final.pathname.startsWith("/login/")) {
+        throw new AuthError("Session expired. Run: lmc login");
       }
-      const json = JSON.parse(res.text);
+      if (res.status !== 200) throw new WSError("Course service returned HTTP " + res.status);
+      const trimmed = res.text.trimStart();
+      if (trimmed.startsWith("<") && /<form\b[^>]*(?:loginform|id=["']login["'])/i.test(trimmed)) {
+        throw new AuthError("Session expired. Run: lmc login");
+      }
+      let json: any;
+      try {
+        json = JSON.parse(res.text);
+      } catch {
+        throw new WSError("Invalid JSON returned by Moodle.");
+      }
       const item = Array.isArray(json) ? json[0] : json;
       if (item && item.error) {
         const ex = item.exception || {};
@@ -344,27 +376,41 @@ export class MoodleClient {
     throw new WSError(message || "Web service error", code, debuginfo);
   }
 
-  /** Re-scrape the sesskey from a logged-in page (cookie mode only). */
-  async refreshSesskey(): Promise<void> {
+  async enrolledCourses(classification = "all", limit = 0): Promise<any[]> {
+    const data = await this.call("core_course_get_enrolled_courses_by_timeline_classification", {
+      classification, limit, offset: 0, sort: "fullname",
+    });
+    if (!Array.isArray(data?.courses)) throw new WSError("Invalid course list from Moodle.");
+    return data.courses;
+  }
+
+  async verifySession(freshLogin = false): Promise<void> {
     if (!this.session) throw new AuthError("Not logged in. Run: lmc login");
-    const res = await this.raw("GET", "/my/", { redirect: "follow" });
-    // Landed on the login page? cookie is dead.
-    if (/\/login\/index\.php/.test(res.headers.get("x-final-url") || "") ||
-        /id="login"|loginform|Log in to/i.test(res.text) && !/M\.cfg/.test(res.text)) {
-      throw new AuthError("Session cookie expired. Run: lmc login");
+    if (this.session.mode === "token") {
+      await this.siteInfo();
+    } else {
+      if (!freshLogin || !this.session.sesskey) await this.refreshSesskey();
+      await this.enrolledCourses("all", 1);
     }
+    saveSession(this.session);
+  }
+
+  async refreshSesskey(): Promise<string> {
+    if (!this.session) throw new AuthError("Not logged in. Run: lmc login");
+    const html = await this.htmlGet("/my/");
+    if (!hasAccount(html)) throw new AuthError("No authenticated account on dashboard. Run: lmc login");
     const m =
-      res.text.match(/"sesskey":"([^"]+)"/) ||
-      res.text.match(/name="sesskey"\s+value="([^"]+)"/) ||
-      res.text.match(/sesskey=([A-Za-z0-9]+)/);
+      html.match(/"sesskey"\s*:\s*"([^"]+)"/) ||
+      html.match(/name="sesskey"\s+value="([^"]+)"/) ||
+      html.match(/sesskey=([A-Za-z0-9]+)/);
     if (!m) {
       throw new AuthError(
         "Could not read a sesskey (session may be dead). Run: lmc login"
       );
     }
     this.session.sesskey = m[1];
-    saveSession(this.session);
     debug("refreshed sesskey");
+    return html;
   }
 
   /** Convenience: pull core_webservice_get_site_info. */

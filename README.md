@@ -1,12 +1,16 @@
 # lmc — XJTLU Learning Mall Core CLI
 
+**Windows 内测版** · [让 Codex 安装和使用](CODEX.md) · [下载便携版](https://github.com/yangx2www-dot/xjtlu-core-cli/releases/tag/v0.2.0-beta.1)
+
+这是独立维护的 Windows 测试分支。反馈请直接联系邀请人，不要向上游提交内测日志或个人资料。
+
 A small, dependency-light TypeScript CLI that puts **XJTLU Learning Mall Core**
 (`https://core.xjtlu.edu.cn`, the university's **Moodle**) on your command line —
 courses, course structure, deadlines, calendar, grades, assignments, messages,
 notifications, file downloads, and **any** Moodle AJAX web-service function.
 
-- **Log in once, from your normal browser.** No passwords stored, no captcha to
-  fight. `lmc` reads and decrypts your existing session cookie from your browser.
+- On Windows, sign in through the CLI's private WebView2 window.
+  A new CLI process can reuse the verified Core session after the window closes.
 - **Commands are never hard-coded.** The callable web-service functions are
   discovered live (`lmc sync`), so the tool tracks the server through upgrades and
   refactors instead of going stale.
@@ -16,32 +20,70 @@ notifications, file downloads, and **any** Moodle AJAX web-service function.
 > Unofficial, community tool for **your own account**. Not affiliated with or
 > endorsed by XJTLU. Use it within the university's acceptable-use policy.
 
-## Why it works the way it does
+## Windows
 
-XJTLU's Learning Mall is Moodle, but with the **web-service / mobile-app API
-disabled** — so there's no long-lived API token, and the mobile-app functions
-(`core_webservice_get_site_info`, `core_course_get_contents`, grade/assignment
-web services, …) return `servicenotavailable`. On top of that, the identity
-provider (`uim.xjtlu.edu.cn`) is a SPA behind a **slider captcha + anti-bot
-fingerprinting**, so scripted/headless login is a dead end (and defeating
-captcha/bot-detection isn't something this tool does).
+Choose the Windows release ZIP for x64, x86 or ARM64 and extract the entire
+archive to a short path. The archive includes Node, the production dependencies,
+and the login helper. Run commands from the extracted folder in PowerShell.
+Read [the Chinese quick start](windows/START.md) for the complete workflow.
 
-So `lmc` takes the robust, portable route:
+~~~powershell
+.\lmc.cmd doctor --json
+.\lmc.cmd login
+.\lmc.cmd status --json
+.\lmc.cmd courses --json
+~~~
 
-1. **You** log in normally in your own browser (captcha/MFA handled by you).
-2. `lmc login --from-browser` reads Learning Mall's cookies from your browser's
-   cookie store and **decrypts them locally** (macOS Keychain / Windows DPAPI /
-   Linux keyring — the same mechanism `browser_cookie3` uses).
-3. Requests use that session against Moodle's logged-in **AJAX endpoint**
-   (`lib/ajax/service.php`) for everything the web UI exposes, and authenticated
-   **page requests** for the rest (grades, files, downloads).
+Use a desktop session with .NET Framework 4.8 and the
+[Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
+Use .NET Framework 4.8.1 for native ARM64. The helper is AnyCPU with separate
+x86, x64 and ARM64 loaders. The portable app needs no global npm install or
+SQLite. Legacy Windows and machines that block WebView2 are outside this target.
 
-The session lasts as long as your browser session does; when it expires, log in
-again in your browser and re-run `lmc login --from-browser`.
+Sign in personally, including MFA. After returning to Learning Mall click the
+top button. Closing the window cancels login. The CLI checks the dashboard
+and enrolled-course service before recording the Core session. It does not
+probe the full catalogue unless you request sync. Each machine needs its own
+login. Never move session files between computers.
 
-## Install
+A bare lmc command may resolve to another version. For a separately installed
+skill, set LMC_CLI to the full path of the local lmc.cmd. A bundled skill can
+resolve the launcher relative to skill/SKILL.md.
 
-Requires Node ≥ 18 and `sqlite3` on PATH (preinstalled on macOS and most Linux).
+Status returns JSON booleans loggedIn and valid. Exit 0 indicates successful
+verification, 3 means authentication required, 2 indicates a service error,
+and 1 indicates a local or network error. State errors name the problematic
+file without printing its data. Check connectivity before attempting a new
+login. Use logout to clear the local session.
+
+Download uses Content-Disposition and then the final URL. Specify -o for
+ambiguous filenames or to choose a new destination. Existing files are never
+overwritten. HTML and invalid PDF or Office signatures are rejected. The
+signature check is not a full document integrity test.
+
+### Building and maintaining the Windows release
+
+Use Node 22 or 24 (minimum 20.19.0), npm, curl.exe, tar.exe and the .NET
+Framework compiler. Run in a clean checkout. The build verifies the pinned
+WebView2 SDK archive before extraction.
+
+~~~powershell
+npm.cmd ci --ignore-scripts
+npm.cmd test
+npm.cmd run package:windows
+~~~
+
+The packaging task checks the official Node archives against pinned SHA-256
+values, installs only production dependencies in staging and writes three ZIPs
+and SHA256SUMS.txt under release/. Keep the x86 runtime on a Node release that
+ships Windows x86. Update hashes and versions in windows/package.cjs together.
+The Windows workflow uses test accounts on localhost only, with no university
+credentials. Run doctor after extraction and perform a separate live login
+and download on each target machine before declaring it fully supported.
+
+## Install on other platforms
+
+Requires Node ≥ 20.19.0 and `sqlite3` on PATH (preinstalled on macOS and most Linux).
 
 ```bash
 git clone <this-repo> xjtlu-core-cli
@@ -148,19 +190,20 @@ escape hatch for the JS-only remainder.
 
 ## Security & privacy
 
-- Your session cookie is stored **only** in `~/.config/xjtlu-core/session.json`
-  (mode `0600`) on your machine. Override the location with `LMC_HOME`.
-- Nothing secret is committed to this repo. `~/.config/xjtlu-core/` is outside it.
-- The tool talks only to `*.xjtlu.edu.cn`. Set `LMC_DEBUG=1` to see every request.
-- Reading your own browser's cookies requires OS keychain access, which your OS
-  gates with a permission prompt.
+- Keep session.json private. By default it is under
+  %LOCALAPPDATA%\XJTLU-Core-CLI\windows-local on Windows and
+  ~/.config/xjtlu-core on other systems. LMC_HOME overrides the directory.
+  Do not put local state under a project or an archive directory.
+- Desktop WebView2 login uses a separate private window. Credentials and MFA
+  belong in the university sign-in page, never in chat, terminal arguments,
+  bug reports, or screenshots. Do not publish raw debug logs.
 
 ## How the code is organized
 
 ```
 src/
   index.ts          # CLI dispatch + arg parsing
-  config.ts         # config / session / manifest storage (0600)
+  config.ts         # config / session / manifest storage (per-user directory)
   moodle.ts         # Moodle client: AJAX + REST transports, auth handling
   browserCookies.ts # read + decrypt cookies from Chrome/Edge/Brave/Firefox
   login.ts          # from-browser / cookie-header / SSO login flows

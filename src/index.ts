@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import {
+  StateError,
   loadConfig,
   saveConfig,
   loadSession,
@@ -12,6 +13,7 @@ import { MoodleClient, AuthError, WSError } from "./moodle";
 import { sync, ensureManifest, componentOf } from "./discovery";
 import {
   browserLogin,
+  checkWebView,
   pasteLogin,
   tokenLogin,
   cookieHeaderLogin,
@@ -101,13 +103,15 @@ async function withManifest(client: MoodleClient): Promise<cmd.Ctx> {
 
 const USAGE = `lmc — XJTLU Learning Mall Core (Moodle) CLI
 
-  Auth — log in once in your normal browser, then:
+  lmc doctor [--json]             check Windows login dependencies offline
+
+  Auth — complete SSO in the dedicated login window:
+    lmc login --browser webview2     Windows native login (default on Windows)
+    lmc login --browser chrome --cookie   interactive Chrome login
     lmc login --from-browser auto    read + decrypt the session from your browser
-                                     (edge|chrome|brave|firefox|auto) [RECOMMENDED]
+                                     (edge|chrome|brave|firefox|auto)
     lmc login --from-browser edge --profile "Profile 1"
     lmc login --cookie-header '...'  paste the Cookie header from DevTools (fallback)
-    lmc login                        drive a browser through SSO (blocked by the
-                                     IdP's anti-bot on this site — prefer the above)
     lmc logout                       forget the saved session
     lmc status [--json]              show login state, user, catalogue age
 
@@ -160,6 +164,12 @@ async function main(): Promise<number> {
   }
 
   switch (command) {
+    case "doctor": {
+      const webview = await checkWebView();
+      emit({ platform: process.platform, arch: process.arch, node: process.version, webview });
+      human(["Windows", process.arch, "Node", process.version, "WebView2", webview].join(" "));
+      return 0;
+    }
     // ---- auth ----
     case "login": {
       const cfg = loadConfig();
@@ -188,15 +198,16 @@ async function main(): Promise<number> {
       } else {
         const br = typeof opts.browser === "string" ? (opts.browser as any) : undefined;
         session = await browserLogin(cfg, {
-          cookieMode: !!opts.cookie,
+          cookieMode: !!opts.cookie || process.platform === "win32",
           scheme: typeof opts.scheme === "string" ? opts.scheme : undefined,
           timeoutMs: opts.timeout ? Number(opts.timeout) * 1000 : undefined,
           browser: br,
         });
       }
-      // Build the live command catalogue (probes available functions).
+      // Full discovery is an explicit 'sync'.
       const client = new MoodleClient(cfg, session);
-      const m = await sync(client, { probe: true });
+      await client.verifySession(true);
+      const m = await sync(client, { probe: false });
       emit({
         loggedIn: true,
         mode: session.mode,
@@ -207,12 +218,9 @@ async function main(): Promise<number> {
         },
         sitename: cfg.sitename,
         release: m.release,
-        availableFunctions: m.availableCount,
+        probed: m.probed,
       });
-      human(
-        `Logged in as ${session.fullname || session.username || "user " + session.userid}. ` +
-          `${m.availableCount} functions available now. Mode: ${session.mode}.`
-      );
+      human("Logged in. Mode: " + session.mode + ".");
       return 0;
     }
 
@@ -224,50 +232,32 @@ async function main(): Promise<number> {
     }
 
     case "status": {
-      const cfg = loadConfig();
-      const session = loadSession();
-      const manifest = loadManifest();
-      const base: any = {
-        loggedIn: !!session,
-        mode: session?.mode,
-        site: cfg.sitename || cfg.baseUrl,
-        baseUrl: cfg.baseUrl,
-        user: session
-          ? { userid: session.userid, username: session.username, fullname: session.fullname }
-          : null,
-        availableFunctions: manifest ? manifest.availableCount : 0,
-        catalogueAgeHours: manifest
-          ? +(manifestAgeMs(manifest) / 3600000).toFixed(1)
-          : null,
-        release: manifest?.release,
-      };
-      if (session) {
-        // live validity check (mode-appropriate, no web services required)
-        try {
-          const client = new MoodleClient(cfg, session);
-          if (session.mode === "cookie") {
-            await client.refreshSesskey();
-          } else {
-            await client.siteInfo();
-          }
-          base.valid = true;
-        } catch (e) {
-          base.valid = false;
-          base.reason = e instanceof Error ? e.message : String(e);
-        }
+      try {
+        const cfg = loadConfig();
+        const session = loadSession();
+        if (!session) throw new AuthError("Not logged in. Run: lmc login");
+        const manifest = loadManifest();
+        await new MoodleClient(cfg, session).verifySession();
+        const site = cfg.sitename || cfg.baseUrl;
+        emit({
+          loggedIn: true, valid: true, mode: session.mode, site, baseUrl: cfg.baseUrl,
+          user: { userid: session.userid, username: session.username, fullname: session.fullname },
+          availableFunctions: manifest?.probed ? manifest.availableCount : null,
+          catalogueAgeHours: manifest ? +(manifestAgeMs(manifest) / 3600000).toFixed(1) : null,
+          release: manifest?.release,
+        });
+        human("Logged in to " + site);
+        return 0;
+      } catch (e) {
+        const reason = e instanceof Error ? e.message : String(e);
+        const error = e instanceof AuthError ? "auth" : e instanceof StateError ? "state" :
+          e instanceof WSError ? "ws" : "general";
+        emit({ loggedIn: false, valid: false, error, reason });
+        human(reason);
+        return error === "auth" ? 3 : error === "ws" ? 2 : 1;
       }
-      emit(base);
-      if (!isJson()) {
-        human(
-          `${base.loggedIn ? (base.valid ? "Logged in" : "Session INVALID — run: lmc login") : "Not logged in"}` +
-            (base.user ? ` as ${base.user.fullname} (${base.user.username})` : "") +
-            `\nSite: ${base.site} | functions: ${base.functioncount} | catalogue age: ${base.catalogueAgeHours ?? "?"}h`
-        );
-      }
-      return base.loggedIn && base.valid === false ? 3 : 0;
     }
 
-    // ---- catalogue ----
     case "sync": {
       const client = buildClient();
       const m = await sync(client, { probe: opts.probe !== false });
@@ -446,6 +436,7 @@ async function main(): Promise<number> {
     case "download": {
       const url = positionals[1];
       if (!url) throw new Error("Usage: lmc download <fileurl> [-o path]");
+      if (opts.o === true) throw new Error("Missing destination after -o.");
       const ctx = await withManifest(buildClient());
       await cmd.download(ctx, url, typeof opts.o === "string" ? opts.o : undefined);
       return 0;
@@ -525,20 +516,22 @@ async function main(): Promise<number> {
 }
 
 main()
-  .then((code) => process.exit(code))
+  .then((code) => { process.exitCode = code; })
   .catch((err) => {
     if (err instanceof AuthError) {
       note("Auth error: " + err.message);
       if (isJson()) emit({ error: "auth", message: err.message });
-      process.exit(3);
+      process.exitCode = 3;
+      return;
     }
     if (err instanceof WSError) {
       note("Web service error: " + err.message + (err.errorcode ? ` [${err.errorcode}]` : ""));
       if (err.debuginfo) debug(err.debuginfo);
       if (isJson()) emit({ error: "ws", errorcode: err.errorcode, message: err.message });
-      process.exit(2);
+      process.exitCode = 2;
+      return;
     }
     note("Error: " + (err instanceof Error ? err.message : String(err)));
     if (isJson()) emit({ error: "general", message: String(err) });
-    process.exit(1);
+    process.exitCode = 1;
   });

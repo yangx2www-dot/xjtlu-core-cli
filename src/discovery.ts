@@ -78,10 +78,9 @@ export async function sync(
 ): Promise<Manifest> {
   // Refresh the sesskey (also validates the session) and grab the release.
   let release: string | undefined;
-  if (client.getSession()?.mode === "cookie") {
+  if (opts.probe !== false && client.getSession()?.mode === "cookie") {
     try {
-      await client.refreshSesskey();
-      const html = await client.htmlGet("/my/");
+      const html = await client.refreshSesskey();
       const rel = html.match(/docs\.moodle\.org\/(\d{3})\//);
       if (rel) release = rel[1];
     } catch (e) {
@@ -132,7 +131,7 @@ export async function ensureManifest(
     return existing;
   }
   // A light (no-probe) sync keeps startup fast; `lmc sync` does the full probe.
-  return sync(client, { probe: !existing });
+  return sync(client, { probe: false });
 }
 
 export function hasFunction(m: Manifest | null, name: string): boolean {

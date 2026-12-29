@@ -5,6 +5,8 @@ import { pickFunction } from "./discovery";
 import { emit, table, note, human } from "./output";
 import { parseForms, parseLinks, resolveFormValues, ParsedForm, discoverFilepicker } from "./web";
 import * as pathmod from "path";
+import { parse as parseDisposition } from "content-disposition";
+import sanitizeFilename from "sanitize-filename";
 
 export interface Ctx {
   client: MoodleClient;
@@ -61,17 +63,7 @@ export async function whoami(ctx: Ctx): Promise<void> {
 // ---- courses --------------------------------------------------------------
 
 export async function courses(ctx: Ctx, classification = "all"): Promise<void> {
-  const fn = pickFunction(
-    ctx.manifest,
-    "core_course_get_enrolled_courses_by_timeline_classification"
-  )!;
-  const r = await ctx.client.call(fn, {
-    classification,
-    limit: 0,
-    offset: 0,
-    sort: "fullname",
-  });
-  const list = r.courses || [];
+  const list = await ctx.client.enrolledCourses(classification);
   const rows = list.map((c: any) => ({
     id: c.id,
     short: c.shortname,
@@ -315,6 +307,15 @@ export async function searchCourses(ctx: Ctx, query: string): Promise<void> {
 
 // ---- download a file (cookie-authenticated) -------------------------------
 
+function downloadName(disposition: string | null, url: string): string {
+  const fromHeader = disposition && parseDisposition(disposition).parameters.filename;
+  const name = fromHeader || decodeURIComponent(pathmod.posix.basename(new URL(url).pathname));
+  const safe = sanitizeFilename(pathmod.win32.basename(name), { replacement: "_" });
+  if (!safe || safe === "_" || /\.php$/i.test(safe))
+    throw new Error("No usable file name. Specify a destination with -o <path>.");
+  return safe;
+}
+
 export async function download(ctx: Ctx, fileUrl: string, out?: string): Promise<void> {
   const s = ctx.client.getSession();
   let url = fileUrl;
@@ -322,8 +323,21 @@ export async function download(ctx: Ctx, fileUrl: string, out?: string): Promise
     url += (url.includes("?") ? "&" : "?") + "token=" + s.token;
   }
   const res = await ctx.client.bytes(url);
-  const target = out || fileUrl.split("/").pop()?.split("?")[0] || "download.bin";
-  fs.writeFileSync(target, res.buf);
+  const target = out ?? downloadName(res.disposition, res.url);
+  if (!res.buf.length || /text\/html|application\/xhtml/i.test(res.contentType || "") ||
+      /^\s*<(?:!doctype html|html|head|body|form)\b/i.test(res.buf.toString("utf8", 0, 512))) {
+    throw new Error("Expected a file, received an empty response or HTML. Check login and the file link.");
+  }
+  if (/\.pdf$/i.test(target) && !res.buf.subarray(0, 5).equals(Buffer.from("%PDF-")))
+    throw new Error("Expected PDF content. No file was written.");
+  if (/\.(docx|xlsx|pptx)$/i.test(target) && (res.buf.length < 4 || res.buf.readUInt32LE(0) !== 0x04034b50))
+    throw new Error("Invalid Office file header. No file was written.");
+  try {
+    fs.writeFileSync(target, res.buf, { flag: "wx" });
+  } catch (e: any) {
+    if (e.code === "EEXIST") throw new Error("File already exists. Choose a different path with -o.");
+    throw e;
+  }
   note(`Saved ${target} (${res.buf.length} bytes, HTTP ${res.status})`);
   emit({ saved: target, status: res.status, bytes: res.buf.length, contentType: res.contentType });
 }

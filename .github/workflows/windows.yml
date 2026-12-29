@@ -1,0 +1,35 @@
+name: Windows CLI
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-2022, node: '20.19.0', arch: x64 }
+          - { runner: windows-2022, node: '22', arch: x86 }
+          - { runner: windows-2025, node: '24', arch: x64 }
+          - { runner: windows-11-arm, node: '24', arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          architecture: ${{ matrix.arch }}
+          cache: npm
+      - run: npm.cmd ci --ignore-scripts
+      - run: npm.cmd test
+      - name: Check native helper without an account
+        shell: pwsh
+        run: |
+          $env:LMC_HOME = Join-Path $env:RUNNER_TEMP "lmc clean profile"
+          $result = .\lmc.cmd doctor --json | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or !$result.webview) { throw "WebView2 runtime check failed" }
+          $status = .\lmc.cmd status --json | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 3 -or $status.error -ne 'auth') { throw "Unexpected session" }
+          exit 0

@@ -1,6 +1,6 @@
 ---
 name: xjtlu-core
-description: Operate XJTLU Learning Mall Core (core.xjtlu.edu.cn, a Moodle site) from the command line via the `lmc` CLI — courses, course structure, deadlines, calendar, grades, assignments, messages, notifications, files, and any Moodle AJAX web-service function. Log in once from your normal browser; commands are discovered live so they never go stale.
+description: Operate XJTLU Learning Mall Core (core.xjtlu.edu.cn, a Moodle site) from the command line via the `lmc` CLI — courses, course structure, deadlines, calendar, grades, assignments, messages, notifications, files, and any Moodle AJAX web-service function. Windows uses a private WebView2 login window.
 ---
 
 # XJTLU Learning Mall Core (`lmc`) — agent operating guide
@@ -17,58 +17,30 @@ and read their stdout.
 - **`lmc` is the single tool.** Every action is a shell command starting with `lmc …`.
 - **Ask for structured output.** Append `--json` to any command to get JSON on
   stdout (human tables and progress go to stderr).
-- **The live catalogue is the source of truth.** Moodle changes and gets
-  upgraded. Run `lmc sync`, then `lmc functions [keyword]` / `lmc describe <fn>`
-  to know what is callable *right now* before assuming a function exists.
-- **Never handle the user's password.** Login reads the session from the user's
-  own browser (they log in there normally, solving any captcha/MFA themselves).
-- **Prefer the curated commands** below; fall back to `lmc call <function>` /
-  `lmc api <METHOD> <path>` for anything else.
+- Keep the requested course and file scope. Use the CLI for course data and downloads.
+- Never ask for a password, verification code, token or Cookie header. Never print
+  private session files or the full list of unrelated courses.
+- Broad discovery with lmc sync is optional and should only run when requested.
 
-## How auth works here (important context)
+## 1. Verify login
 
-This Moodle site has its **web services / mobile app service disabled**, so there
-is **no long-lived API token** and functions like `core_webservice_get_site_info`,
-`core_course_get_contents`, grade and assignment web services are **not reachable**
-(`servicenotavailable`). Also, the XJTLU identity provider (`uim.xjtlu.edu.cn`) is
-a SPA protected by a **slider captcha + anti-bot fingerprinting**, so headless /
-automated SSO does not work (and bypassing captcha/bot-detection is out of scope).
+On Windows resolve ../lmc.cmd relative to this SKILL.md file, or use the
+absolute launcher path in LMC_CLI when this skill is installed separately.
+Use the resolved launcher for every command. Do not silently use the global
+npm shim. Run doctor --json for an offline dependency check, then status --json.
+Exit code 3 means authentication is required. For a state error, report the
+invalid local file without showing its contents. For a network or service
+failure, preserve the session and report the error.
+If authentication is required, run login and let
+the user sign in normally in the private WebView2 window. They must click the
+button above the page after returning to Learning Mall. Do not automate MFA.
+After confirmation, require both loggedIn and valid in a new status process.
+On other platforms, use the authentication instructions in README.md.
 
-`lmc` therefore authenticates with the **logged-in session cookie**, obtained by
-reading and decrypting it from the user's **own browser** cookie store:
-
-- Transport: the logged-in **AJAX endpoint** `lib/ajax/service.php` (session
-  cookie + `sesskey`) for functions the Moodle UI exposes, plus authenticated
-  **page requests** for the rest (grades, files, downloads).
-- The session lasts as long as the browser session does. When it expires, the
-  user re-logs-in in their browser and re-runs `lmc login --from-browser …`.
-
-## 1. Make sure the user is authenticated
-
-```bash
-lmc status --json
-```
-
-If `loggedIn` is false or `valid` is false, log in (the user must already be
-logged in to https://core.xjtlu.edu.cn/ in their normal browser):
-
-```bash
-lmc login --from-browser auto     # tries edge, chrome, brave, firefox…
-# or name the browser / profile explicitly:
-lmc login --from-browser edge --profile "Default"
-```
-
-Fallbacks if the browser read fails (e.g. Linux keyring, or a locked profile):
-
-```bash
-# Paste the Cookie request header from DevTools → Network → a core.xjtlu.edu.cn
-# request → Request Headers → Cookie:
-lmc login --cookie-header 'MoodleSession=…; SERVERID=…; …'
-```
-
-On macOS the first `--from-browser` may raise a Keychain prompt — the user clicks
-**Allow** once. Config + session live in `~/.config/xjtlu-core/` (mode 0600);
-override the directory with `LMC_HOME`.
+Use courses --json to identify only the requested course, then course <id> --json
+and page <url> --links --json if needed. Download only the requested file from
+the configured Core host to a new path. Validate its format. Do not count a
+browser page or an earlier local download as a CLI result.
 
 ## 2. Keep the command set current (self-updating)
 
@@ -82,7 +54,7 @@ lmc functions --available      # only functions callable now
 lmc describe core_calendar_get_action_events_by_timesort --json
 ```
 
-The catalogue is re-probed on login and by `lmc sync`; after a Moodle upgrade or
+Only `lmc sync` probes the full catalogue; after a Moodle upgrade or
 config change, re-running `lmc sync` reflects the new availability with no code
 changes.
 

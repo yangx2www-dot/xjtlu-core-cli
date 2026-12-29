@@ -3,9 +3,8 @@ import * as os from "os";
 import * as path from "path";
 
 /**
- * All persisted state lives in one directory (default ~/.config/xjtlu-core,
- * overridable with LMC_HOME). Everything is written 0600 because session.json
- * holds a long-lived web-service token / session cookie.
+ * LMC_HOME overrides the per-user directory. Session files contain credentials.
+ * Use private user directories on Windows, where POSIX modes do not set ACLs.
  */
 
 export interface SiteConfig {
@@ -76,6 +75,8 @@ const DEFAULT_BASE = "https://core.xjtlu.edu.cn";
 export function homeDir(): string {
   const override = process.env.LMC_HOME;
   if (override) return override;
+  if (process.platform === "win32" && process.env.LOCALAPPDATA)
+    return path.join(process.env.LOCALAPPDATA, "XJTLU-Core-CLI", "windows-local");
   const xdg = process.env.XDG_CONFIG_HOME;
   if (xdg) return path.join(xdg, "xjtlu-core");
   return path.join(os.homedir(), ".config", "xjtlu-core");
@@ -96,19 +97,26 @@ function pathFor(name: string): string {
   return path.join(homeDir(), name);
 }
 
+export class StateError extends Error {}
+
 function readJson<T>(name: string): T | null {
   try {
     const raw = fs.readFileSync(pathFor(name), "utf8");
-    return JSON.parse(raw) as T;
-  } catch {
-    return null;
+    const value = JSON.parse(raw);
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new SyntaxError();
+    return value as T;
+  } catch (e: any) {
+    if (e.code === "ENOENT") return null;
+    if (e instanceof SyntaxError) throw new StateError("Invalid " + name + ". " +
+      (name === "session.json" ? "Run lmc login to renew the session." : "Check the local file."));
+    throw new StateError("Cannot read " + name + ". Check file permissions.");
   }
 }
 
 function writeJson(name: string, value: unknown): void {
   ensureHome();
   const p = pathFor(name);
-  const tmp = p + ".tmp";
+  const tmp = p + "." + process.pid + ".tmp";
   fs.writeFileSync(tmp, JSON.stringify(value, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, p);
   try {
@@ -122,7 +130,11 @@ function writeJson(name: string, value: unknown): void {
 
 export function loadConfig(): SiteConfig {
   const existing = readJson<SiteConfig>("config.json");
-  if (existing && existing.baseUrl) return existing;
+  if (existing) {
+    if (typeof existing.baseUrl !== "string" || !/^https?:\/\/[^/]/.test(existing.baseUrl))
+      throw new StateError("Invalid baseUrl in config.json.");
+    return existing;
+  }
   const base = (process.env.LMC_BASE_URL || DEFAULT_BASE).replace(/\/+$/, "");
   const fresh: SiteConfig = {
     baseUrl: base,
@@ -141,7 +153,14 @@ export function saveConfig(cfg: SiteConfig): void {
 // ---- session --------------------------------------------------------------
 
 export function loadSession(): Session | null {
-  return readJson<Session>("session.json");
+  const s = readJson<Session>("session.json");
+  if (!s) return null;
+  const present = (v: unknown) => typeof v === "string" && v.trim().length > 0;
+  if (s.mode === "token" && present(s.token)) return s;
+  if (s.mode === "cookie" && (present(s.cookie) ||
+      (Array.isArray(s.cookies) && s.cookies.some(c => /^MoodleSession/i.test(c?.name) && present(c.value)) &&
+       s.cookies.every(c => present(c?.name) && typeof c.value === "string")))) return s;
+  throw new StateError("Invalid session.json. Run lmc login to renew the session.");
 }
 
 export function saveSession(s: Session): void {
@@ -149,11 +168,7 @@ export function saveSession(s: Session): void {
 }
 
 export function clearSession(): void {
-  try {
-    fs.rmSync(pathFor("session.json"));
-  } catch {
-    /* ignore */
-  }
+  fs.rmSync(pathFor("session.json"), { force: true });
 }
 
 // ---- manifest (dynamic function catalogue) --------------------------------
