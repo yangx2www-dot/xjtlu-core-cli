@@ -9,6 +9,25 @@ const exec = promisify(require("node:child_process").execFile);
 const { hasAccount } = require("../dist/moodle");
 const entry = path.resolve("dist/index.js");
 
+test("doctor preserves both Windows runtime field names", { skip: process.platform !== "win32" }, async () => {
+  const {stdout, stderr} = await exec(process.execPath, [entry, "doctor", "--json"]);
+  const d = JSON.parse(stdout);
+  assert.match(d.webview, /^\d+\./);
+  assert.equal(d.webview2, d.webview);
+  assert.equal(stderr, "");
+});
+
+test("WebView2 reports timeout and cancellation separately", () => {
+  const { webViewError, loginTimeout } = require("../dist/login");
+  assert.equal(loginTimeout(undefined), 3600000);
+  assert.equal(loginTimeout("120"), 120000);
+  for (const input of [true, "NaN", "0", "1.5", "86401"]) assert.throws(() => loginTimeout(input));
+  assert.equal(webViewError({code:1}).reason, "login_cancelled");
+  assert.equal(webViewError({code:5}).reason, "login_timeout");
+  assert.equal(webViewError({killed:true}).reason, "login_timeout");
+  assert.equal(webViewError({code:3}).reason, "session_capture_failed");
+});
+
 for (const sample of [null, '{"mode":', '{}', '{"mode":"cookie","cookies":[]}']) {
   test(sample === null ? "fresh install requires login" : "invalid session: " + sample, async t => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lmc-state-"));
@@ -109,12 +128,18 @@ test("CLI verifies the session before saving and reuses it across processes", as
   const env = { ...process.env, LMC_HOME: dir, LMC_BASE_URL: "http://127.0.0.1:" + server.address().port };
   for (const key of Object.keys(env)) if (/^https?_proxy$/i.test(key)) delete env[key];
   async function cli(...args) {
-    const { stdout } = await exec(process.execPath, [entry, ...args, "--json"], { env, cwd: dir });
+    const { stdout, stderr } = await exec(process.execPath, [entry, ...args, "--json"], { env, cwd: dir });
+    assert.equal(stderr, "", "JSON mode must not report success on stderr");
     return JSON.parse(stdout);
   }
   const connect = () => cli("login", "--cookie-header", "MoodleSession=synthetic");
   for (scenario of ["login", "redirect", "denied", "bad"]) {
-    await assert.rejects(connect, { code: scenario === "bad" ? 2 : 3 });
+    await assert.rejects(connect, e => {
+      const reply = JSON.parse(e.stdout);
+      assert.equal(reply.reason, "session_verification_failed");
+      assert.equal(e.stderr, "");
+      return e.code === (scenario === "bad" ? 2 : 3);
+    });
     assert.equal(fs.existsSync(session), false);
   }
   scenario = "ok";
@@ -147,11 +172,19 @@ test("CLI verifies the session before saving and reuses it across processes", as
   assert.equal((await cli("download", "/view.php?id=123")).saved, "作业 CW2.docx");
   assert.equal((await cli("download", "/redirect.php")).saved, "notes.pdf");
   assert.equal((await cli("download", "/unsafe.php")).saved, "demo_1_.pdf");
-  await assert.rejects(cli("download", "/view.php?id=123"), /already exists/);
-  await assert.rejects(cli("download", "/empty-name.php"), /-o/);
-  await assert.rejects(cli("download", "/bad.docx"), /Office/);
+  const jsonFailure = pattern => e => {
+    assert.equal(e.stderr, "");
+    assert.match(JSON.parse(e.stdout).message, pattern);
+    return e.code === 1;
+  };
+  await assert.rejects(cli("download", "/view.php?id=123"), jsonFailure(/already exists/));
+  await assert.rejects(cli("download", "/empty-name.php"), jsonFailure(/-o/));
+  await assert.rejects(cli("download", "/bad.docx"), jsonFailure(/Office/));
   assert.equal(fs.existsSync(path.join(dir, "view.php")), false);
-  await assert.rejects(cli("download", "/notes.pdf", "-o"), /Missing destination/);
+  await assert.rejects(cli("download", "/notes.pdf", "-o"), jsonFailure(/Missing destination/));
+  const plain = await exec(process.execPath, [entry, "download", "/notes.pdf", "-o", "plain.pdf"], { env, cwd: dir });
+  assert.equal(plain.stderr, "");
+  assert.match(plain.stdout, /Saved plain.pdf/);
   scenario = "login";
   await assert.rejects(cli("status"), e => e.code === 3 && JSON.parse(e.stdout).loggedIn === false);
   assert.equal((await cli("logout")).loggedIn, false);

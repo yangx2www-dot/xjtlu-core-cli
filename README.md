@@ -1,6 +1,6 @@
 # lmc — XJTLU Learning Mall Core CLI
 
-**Windows 内测版** · [让 Codex 安装和使用](CODEX.md) · [下载便携版](https://github.com/yangx2www-dot/xjtlu-core-cli/releases/tag/v0.2.0-beta.1)
+**Windows 内测版** · [让 Codex 安装和使用](CODEX.md) · [下载便携版](https://github.com/yangx2www-dot/xjtlu-core-cli/releases/tag/v0.2.0-beta.2)
 
 这是独立维护的 Windows 测试分支。反馈请直接联系邀请人，不要向上游提交内测日志或个人资料。
 

@@ -14,6 +14,8 @@ import { sync, ensureManifest, componentOf } from "./discovery";
 import {
   browserLogin,
   checkWebView,
+  loginTimeout,
+  LoginError,
   pasteLogin,
   tokenLogin,
   cookieHeaderLogin,
@@ -106,7 +108,7 @@ const USAGE = `lmc — XJTLU Learning Mall Core (Moodle) CLI
   lmc doctor [--json]             check Windows login dependencies offline
 
   Auth — complete SSO in the dedicated login window:
-    lmc login --browser webview2     Windows native login (default on Windows)
+    lmc login --browser webview2     Windows login (60 minutes, --timeout in seconds)
     lmc login --browser chrome --cookie   interactive Chrome login
     lmc login --from-browser auto    read + decrypt the session from your browser
                                      (edge|chrome|brave|firefox|auto)
@@ -151,27 +153,29 @@ const USAGE = `lmc — XJTLU Learning Mall Core (Moodle) CLI
 
 // ---- main -----------------------------------------------------------------
 
+const { positionals, opts } = parseArgs(process.argv.slice(2));
+
 async function main(): Promise<number> {
-  const argv = process.argv.slice(2);
-  const { positionals, opts } = parseArgs(argv);
   if (opts.json) setJsonMode(true);
   if (opts.debug) process.env.LMC_DEBUG = "1";
 
   const command = positionals[0];
   if (!command || command === "help" || opts.help) {
-    note(USAGE);
+    if (isJson()) emit({ usage: USAGE });
+    else note(USAGE);
     return 0;
   }
 
   switch (command) {
     case "doctor": {
       const webview = await checkWebView();
-      emit({ platform: process.platform, arch: process.arch, node: process.version, webview });
+      emit({ platform: process.platform, arch: process.arch, node: process.version, webview, webview2: webview });
       human(["Windows", process.arch, "Node", process.version, "WebView2", webview].join(" "));
       return 0;
     }
     // ---- auth ----
     case "login": {
+      const timeoutMs = opts.timeout === undefined ? undefined : loginTimeout(opts.timeout);
       const cfg = loadConfig();
       // Refresh public config (endpoints/site name) — harmless and keeps us current.
       try {
@@ -200,7 +204,7 @@ async function main(): Promise<number> {
         session = await browserLogin(cfg, {
           cookieMode: !!opts.cookie || process.platform === "win32",
           scheme: typeof opts.scheme === "string" ? opts.scheme : undefined,
-          timeoutMs: opts.timeout ? Number(opts.timeout) * 1000 : undefined,
+          timeoutMs,
           browser: br,
         });
       }
@@ -510,7 +514,8 @@ async function main(): Promise<number> {
     }
 
     default:
-      note(`Unknown command: ${command}\n\n` + USAGE);
+      if (isJson()) emit({ error: "usage", message: "Unknown command" });
+      else note(`Unknown command: ${command}\n\n` + USAGE);
       return 1;
   }
 }
@@ -518,20 +523,22 @@ async function main(): Promise<number> {
 main()
   .then((code) => { process.exitCode = code; })
   .catch((err) => {
+    const reason = positionals[0] === "login" ? "session_verification_failed" : undefined;
     if (err instanceof AuthError) {
       note("Auth error: " + err.message);
-      if (isJson()) emit({ error: "auth", message: err.message });
+      emit({ error: "auth", reason, message: err.message });
       process.exitCode = 3;
       return;
     }
     if (err instanceof WSError) {
       note("Web service error: " + err.message + (err.errorcode ? ` [${err.errorcode}]` : ""));
       if (err.debuginfo) debug(err.debuginfo);
-      if (isJson()) emit({ error: "ws", errorcode: err.errorcode, message: err.message });
+      emit({ error: "ws", reason, errorcode: err.errorcode, message: err.message });
       process.exitCode = 2;
       return;
     }
     note("Error: " + (err instanceof Error ? err.message : String(err)));
-    if (isJson()) emit({ error: "general", message: String(err) });
+    emit({ error: err instanceof LoginError ? "login" : "general",
+      reason: err instanceof LoginError ? err.reason : undefined, message: String(err) });
     process.exitCode = 1;
   });

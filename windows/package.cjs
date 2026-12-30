@@ -43,6 +43,13 @@ try {
     execFileSync("tar.exe", ["-a", "-cf", path.resolve("release", zip), "-C", stage, "."]);
     checksums.push(hash(path.join("release", zip)) + "  " + zip);
   }
+  const template = fs.readFileSync("windows/install.ps1", "utf8");
+  const pins = checksums.map(line => {
+    const [digest, name] = line.split("  ");
+    return "    '" + name + "' = '" + digest + "'";
+  });
+  fs.writeFileSync("release/Install-Lmc.ps1", template.replace("    # RELEASE_HASHES", pins.join("\n")));
+  checksums.push(hash("release/Install-Lmc.ps1") + "  Install-Lmc.ps1");
   fs.writeFileSync("release/SHA256SUMS.txt", checksums.join("\n") + "\n");
 } finally {
   fs.rmSync(stage, { recursive: true, force: true });

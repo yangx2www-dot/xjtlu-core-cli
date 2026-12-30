@@ -2,7 +2,7 @@ import * as fs from "fs";
 import { MoodleClient, WSError, AuthError } from "./moodle";
 import { Manifest, saveSession } from "./config";
 import { pickFunction } from "./discovery";
-import { emit, table, note, human } from "./output";
+import { emit, table, note, human, isJson } from "./output";
 import { parseForms, parseLinks, resolveFormValues, ParsedForm, discoverFilepicker } from "./web";
 import * as pathmod from "path";
 import { parse as parseDisposition } from "content-disposition";
@@ -338,7 +338,7 @@ export async function download(ctx: Ctx, fileUrl: string, out?: string): Promise
     if (e.code === "EEXIST") throw new Error("File already exists. Choose a different path with -o.");
     throw e;
   }
-  note(`Saved ${target} (${res.buf.length} bytes, HTTP ${res.status})`);
+  if (!isJson()) console.log(`Saved ${target} (${res.buf.length} bytes, HTTP ${res.status})`);
   emit({ saved: target, status: res.status, bytes: res.buf.length, contentType: res.contentType });
 }
 

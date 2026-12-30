@@ -1,6 +1,6 @@
 {
   "name": "xjtlu-core-cli",
-  "version": "0.2.0-beta.1",
+  "version": "0.2.0-beta.2",
   "description": "Dynamic CLI for XJTLU Learning Mall Core (Moodle) — login once, drive every web-service function the site exposes.",
   "bin": {
     "lmc": "dist/index.js"

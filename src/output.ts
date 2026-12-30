@@ -1,7 +1,7 @@
 /**
  * Output contract (mirrors the sibling `uno` CLI):
  *  - `--json` prints machine JSON on stdout, nothing else on stdout.
- *  - Human-readable tables / notes go to stderr so piping `--json` stays clean.
+ *  - Human-readable tables and progress are suppressed in JSON mode.
  */
 
 let jsonMode = false;
@@ -22,7 +22,7 @@ export function emit(data: unknown): void {
 }
 
 export function note(msg: string): void {
-  // Human progress / hints -> stderr always.
+  if (jsonMode) return;
   process.stderr.write(msg + "\n");
 }
 

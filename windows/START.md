@@ -5,7 +5,7 @@
 
 1. 运行 `.\lmc.cmd doctor`，检查 Node.js 与 WebView2。若缺少运行时，从
    [微软官网下载 WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。
-2. 运行 `.\lmc.cmd login`，在独立窗口手动完成学校登录。返回 Learning Mall 后点击顶部中文按钮。
+2. 运行 `.\lmc.cmd login`，在独立窗口手动完成学校登录。返回 Learning Mall 后务必点击顶部蓝色确认按钮。直接关闭等于取消。倒计时默认 60 分钟，可用 --timeout 指定秒数。
 3. 运行 `.\lmc.cmd status --json`，确认 loggedIn 和 valid 均为 true。
 4. 用 courses 查询课程号，再用 course 查询资料链接。只下载自己有权访问的文件。
 

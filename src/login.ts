@@ -8,7 +8,7 @@ import {
   homeDir,
 } from "./config";
 import { note, debug } from "./output";
-import { siteFetch, hasAccount, MoodleClient } from "./moodle";
+import { siteFetch, hasAccount, MoodleClient, AuthError } from "./moodle";
 import type { BrowserName } from "./browserCookies";
 
 /** Public, unauthenticated site config (endpoints, identity providers, name). */
@@ -149,7 +149,7 @@ export async function finishCookieSession(
   cookies: { name: string; value: string }[]
 ): Promise<Session> {
   if (!cookies.some((c) => /^MoodleSession/i.test(c.name))) {
-    throw new Error("No MoodleSession cookie present — are you logged in to the site?");
+    throw new AuthError("No MoodleSession after confirmation. Sign in to Learning Mall and confirm again.");
   }
   const session: Session = { mode: "cookie", cookies, capturedAt: new Date().toISOString() };
   const client = new MoodleClient(cfg, session);
@@ -214,20 +214,39 @@ export async function fromBrowserLogin(
   return finishCookieSession(cfg, use.map((c: any) => ({ name: c.name, value: c.value })));
 }
 
+export class LoginError extends Error {
+  constructor(public reason: string, message: string) { super(message); }
+}
+
+export function loginTimeout(input: unknown): number {
+  if (input === undefined) return 3_600_000;
+  if (typeof input !== "string" || !/^[1-9]\d*$/.test(input) || Number(input) > 86400)
+    throw new LoginError("invalid_timeout", "--timeout requires 1 to 86400 whole seconds.");
+  return Number(input) * 1000;
+}
+
+// Never print a child process error object: stdout may contain private session data.
+export function webViewError(e: {code?: string | number; killed?: boolean}): LoginError {
+  if (e.killed || e.code === 5) return new LoginError("login_timeout", "Login timed out. Run lmc login again and click the blue confirmation button after returning to Learning Mall.");
+  if (e.code === 1) return new LoginError("login_cancelled", "Login cancelled before confirmation. No new session was saved.");
+  if (e.code === 3) return new LoginError("session_capture_failed", "Could not read the private login window's Core session.");
+  if (e.code === 4) return new LoginError("runtime_missing", "Install Microsoft Edge WebView2 Runtime: https://developer.microsoft.com/microsoft-edge/webview2/");
+  if (e.code === "ENOENT") return new LoginError("helper_missing", "Missing WebView2 helper. Extract the entire Windows ZIP or rebuild.");
+  return new LoginError("webview_start_failed", "WebView2 failed to start. Check the state folder, .NET Framework and WebView2.");
+}
+
 async function runWebView(arg: string, timeout: number): Promise<string> {
   if (process.platform !== "win32") throw new Error("WebView2 requires Windows.");
   const exe = path.join(__dirname, "webview2", "Login.exe");
+  const args = arg === "--check" ? [arg] : [arg, String(timeout / 1000)];
   try {
-    const { stdout } = await promisify(execFile)(exe, [arg], { timeout, encoding: "utf8" });
+    const { stdout } = await promisify(execFile)(exe, args, {
+      timeout: arg === "--check" ? timeout : timeout + 5000, encoding: "utf8",
+    });
     return stdout;
   } catch (e: any) {
-    // Never print the child process output: it may contain private session data.
-    if (e.code === "ENOENT") throw new Error("Missing WebView2 helper. Run npm.cmd run build on Windows.");
-    if (e.code === 1) throw new Error("Login cancelled before confirmation.");
-    if (e.code === 3) throw new Error("Could not read the private login window's Core session.");
-    if (e.code === 4) throw new Error("Install Microsoft Edge WebView2 Runtime: https://developer.microsoft.com/microsoft-edge/webview2/");
-    if (e.killed) throw new Error("WebView2 timed out.");
-    throw new Error("WebView2 failed to start. Check .NET Framework 4.8 and the runtime loaders.");
+    if (arg === "--check" && e.killed) throw new Error("WebView2 diagnostic timed out.");
+    throw webViewError(e);
   }
 }
 
@@ -245,12 +264,12 @@ export async function browserLogin(
     if (cfg.baseUrl !== "https://core.xjtlu.edu.cn")
       throw new Error("WebView2 login only supports XJTLU Core.");
     note("Sign in to XJTLU, then click the top button after returning to Learning Mall.");
-    const result = await runWebView(homeDir(), opts.timeoutMs ?? 15 * 60 * 1000);
+    const result = await runWebView(homeDir(), opts.timeoutMs ?? loginTimeout(undefined));
     let cookies;
     try {
       cookies = JSON.parse(result);
     } catch {
-      throw new Error("Invalid login response from WebView2.");
+      throw new LoginError("session_capture_failed", "Invalid login response from WebView2.");
     }
     return finishCookieSession(cfg, cookies);
   }
